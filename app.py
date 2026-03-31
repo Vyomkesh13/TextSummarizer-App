@@ -1,18 +1,21 @@
+import logging
 import re
+from pathlib import Path
 
 import torch
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel
-from transformers import T5ForConditionalGeneration, T5Tokenizer
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+from transformers import T5ForConditionalGeneration, T5Tokenizer
 
 app = FastAPI(title="Text Summarizer App", description="Text Summarization using T5", version="1.0")
 
 MODEL_DIR = "./saved_summary_model"
-
-model = T5ForConditionalGeneration.from_pretrained(MODEL_DIR)
-tokenizer = T5Tokenizer.from_pretrained(MODEL_DIR)
+logger = logging.getLogger(__name__)
+model = None
+tokenizer = None
+model_load_error = None
 
 # device
 if torch.backends.mps.is_available():
@@ -22,12 +25,39 @@ elif torch.cuda.is_available():
 else:
     device = torch.device("cpu")
 
-model.to(device)
-
 templates = Jinja2Templates(directory=".")
 
 class DialogueInput(BaseModel):
     dialogue: str
+
+
+def load_model() -> None:
+    global model, tokenizer, model_load_error
+
+    if model is not None and tokenizer is not None:
+        return
+
+    try:
+        model_path = Path(MODEL_DIR)
+        if not model_path.exists():
+            raise FileNotFoundError(f"Model directory not found: {model_path.resolve()}")
+
+        logger.info("Loading model from %s on device %s", model_path.resolve(), device)
+        tokenizer = T5Tokenizer.from_pretrained(MODEL_DIR)
+        model = T5ForConditionalGeneration.from_pretrained(MODEL_DIR)
+        model.to(device)
+        model_load_error = None
+        logger.info("Model loaded successfully")
+    except Exception as exc:
+        model = None
+        tokenizer = None
+        model_load_error = str(exc)
+        logger.exception("Failed to load model")
+
+
+@app.on_event("startup")
+async def startup_event():
+    load_model()
 
 def clean_data(text: str) -> str:
     text = re.sub(r"\r\n", " ", text)
@@ -37,6 +67,10 @@ def clean_data(text: str) -> str:
     return text
 
 def summarize_dialogue(dialogue: str) -> str:
+    load_model()
+    if model is None or tokenizer is None:
+        raise RuntimeError(model_load_error or "Model failed to load.")
+
     dialogue = clean_data(dialogue)
     if not dialogue:
         raise ValueError("Dialogue cannot be empty.")
@@ -67,12 +101,19 @@ async def summarize(dialogue_input: DialogueInput):
         summary = summarize_dialogue(dialogue_input.dialogue)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"summary": summary}
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "device": str(device)}
+    return {
+        "status": "ok" if model_load_error is None else "error",
+        "device": str(device),
+        "model_loaded": model is not None and tokenizer is not None,
+        "error": model_load_error,
+    }
 
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+    return templates.TemplateResponse(request=request, name="index.html")
